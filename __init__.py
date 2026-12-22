@@ -150,21 +150,27 @@ class CachedCompressor(ContextCompressor):
     def _build_summary_prompt(
         self, content_to_summarize: str, summary_budget: int, focus_topic: Optional[str],
         memory_context: str, has_user_turn: bool,
-    ) -> str:
+    ) -> summary.Prompt:
         if not self._prefix_allowed():
             return super()._build_summary_prompt(
                 content_to_summarize, summary_budget, focus_topic, memory_context, has_user_turn)
         return super()._build_summary_prompt(
             TURNS_POINTER, summary_budget, focus_topic, memory_context, has_user_turn)
 
-    def _call_summary_llm(self, prompt: str, prompt_started_at: float) -> str:
+    def _call_summary_llm(
+        self, prompt: summary.Prompt, prompt_started_at: float, data_use: frozenset[str] = frozenset(),
+    ) -> str:
+        # Hermes 0.23 ne connaît pas ``data_use`` : on ne le passe que s'il porte une exigence, un
+        # ensemble vide étant la valeur par défaut des versions qui le connaissent.
+        parent_args = (data_use,) if data_use else ()
         if not self._prefix_allowed():
-            return super()._call_summary_llm(prompt, prompt_started_at)
+            return super()._call_summary_llm(prompt, prompt_started_at, *parent_args)
         wire = self._wire_for_session()
         window_end = self._window_end if self._same_shape else None
-        messages = summary.reader_messages(wire, self._window, prompt, window_end=window_end)
+        messages = summary.reader_messages(
+            wire, self._window, summary.instruction_text(prompt), window_end=window_end)
         if wire is None or messages is None:
-            return super()._call_summary_llm(prompt, prompt_started_at)
+            return super()._call_summary_llm(prompt, prompt_started_at, *parent_args)
 
         latency = {"prompt_build_ms": max(0, int((time.monotonic() - prompt_started_at) * 1000))}
         started = time.monotonic()
@@ -176,13 +182,16 @@ class CachedCompressor(ContextCompressor):
             "api_mode": wire.get("api_mode") or None,
             "api_key": self.api_key or None,
         }
+        # Le fil capturé ne porte plus les marques d'usage des données : sans ce report, l'exigence
+        # calculée par le parent serait perdue sur le chemin préfixe.
+        policy: dict[str, Any] = {"data_use": data_use} if data_use else {}
         try:
             # Même protection que le parent : un message entrant ne doit pas couper le résumé.
             with aux_interrupt_protection():
                 response = call_llm(
                     task="compression", messages=messages, tools=wire.get("tools") or None,
                     main_runtime=summary.main_runtime(wire, self.api_key),
-                    route_info=route_info, latency_info=latency, **route)
+                    route_info=route_info, latency_info=latency, **policy, **route)
         finally:
             record = getattr(self, "_record_aux_compression_call", None)
             if callable(record):

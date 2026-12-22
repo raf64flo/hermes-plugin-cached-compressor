@@ -7,9 +7,26 @@ compaction, et ajouter l'instruction de synthèse du parent.
 
 from __future__ import annotations
 
-from typing import Any, Optional
+from typing import Any, Optional, Union
 
 from .alignment import wire_cut
+
+#: Consigne du parent : une chaîne (Hermes 0.23) ou ``[système, *tours typés, user]`` (Hermes 1.x).
+Prompt = Union[str, list[dict[str, Any]]]
+
+
+def instruction_text(prompt: Prompt) -> str:
+    """La consigne seule, en un texte à placer après le préfixe fil.
+
+    Les tours typés que le parent intercale sont écartés : le préfixe les contient déjà. La consigne
+    système rejoint le message final, car un autre message système en tête casserait le cache.
+    """
+    if isinstance(prompt, str):
+        return prompt
+    if not prompt:
+        return ""
+    parts = [prompt[0]] if len(prompt) > 1 and prompt[0].get("role") == "system" else []
+    return "\n\n".join(str(message.get("content") or "") for message in [*parts, prompt[-1]])
 
 
 def route_matches(
