@@ -219,18 +219,23 @@ def test_resume_tronque_leve(monkeypatch) -> None:
         engine._call_summary_llm("INSTRUCTION", 0.0)
 
 
+def _prompt_text(prompt) -> str:
+    """Tout le texte du prompt, tours typés compris, quelle que soit la forme rendue par le parent."""
+    return prompt if isinstance(prompt, str) else "\n".join(str(m.get("content") or "") for m in prompt)
+
+
 def test_prompt_pointe_vers_la_requete_quand_la_capture_est_utilisable() -> None:
     SLOT.record(request={"messages": WIRE["messages"]}, request_messages=WIRE["messages"],
                 model="m-session", provider="p-session", base_url="", api_mode="")
     engine = _engine()
-    prompt = engine._build_summary_prompt("TOURS ENORME " * 500, 500, None, "", True)
+    prompt = _prompt_text(engine._build_summary_prompt("TOURS ENORME " * 500, 500, None, "", True))
     assert "The turns to summarize are the earlier messages" in prompt
     assert "TOURS ENORME" not in prompt
 
 
 def test_prompt_garde_le_contenu_sans_capture() -> None:
     engine = _engine()
-    prompt = engine._build_summary_prompt("TOURS ORIGINAUX", 500, None, "", True)
+    prompt = _prompt_text(engine._build_summary_prompt("TOURS ORIGINAUX", 500, None, "", True))
     assert "TOURS ORIGINAUX" in prompt
 
 
@@ -247,3 +252,71 @@ def test_le_hit_de_cache_est_trace(monkeypatch) -> None:
     assert engine._call_summary_llm("INSTRUCTION", 0.0) == "RÉSUMÉ"
     assert engine._active_compression_telemetry["cache_read_tokens"] == 94
     assert engine._active_compression_telemetry["cache_read_ratio"] == 0.94
+
+
+def _record_wire() -> None:
+    SLOT.record(request={"messages": WIRE["messages"]}, request_messages=WIRE["messages"],
+                model="m-session", provider="p-session", base_url="", api_mode="")
+
+
+def test_instruction_text_ecarte_les_tours_types() -> None:
+    prompt = [{"role": "system", "content": "CONSIGNE"},
+              {"role": "user", "content": "tour typé"},
+              {"role": "assistant", "content": None, "tool_calls": []},
+              {"role": "user", "content": "SOURCE"}]
+    assert summary.instruction_text(prompt) == "CONSIGNE\n\nSOURCE"
+    assert summary.instruction_text([{"role": "user", "content": "SEUL"}]) == "SEUL"
+    assert summary.instruction_text("CHAINE") == "CHAINE"
+    assert summary.instruction_text([]) == ""
+
+
+def test_data_use_part_avec_le_prefixe(monkeypatch) -> None:
+    _record_wire()
+    seen: dict = {}
+
+    def fake_call_llm(**kwargs):
+        seen.update(kwargs)
+        return _response()
+
+    monkeypatch.setattr("cached_compressor_under_test.call_llm", fake_call_llm)
+    engine = _engine()
+    engine._window = WINDOW
+    engine._call_summary_llm("INSTRUCTION", 0.0, frozenset({"no-train"}))
+    assert seen["data_use"] == frozenset({"no-train"})
+
+
+@pytest.mark.parametrize("avec_fil", [False, True])
+def test_data_use_est_transmis_au_parent(monkeypatch, avec_fil) -> None:
+    # Sans fil : préfixe refusé. Avec fil mais sans fenêtre : alignement impossible. Deux replis.
+    if avec_fil:
+        _record_wire()
+    seen: list = []
+
+    def parent(self, prompt, started, data_use=frozenset()):
+        seen.append((prompt, data_use))
+        return "PARENT"
+
+    monkeypatch.setattr("agent.context_compressor.ContextCompressor._call_summary_llm", parent)
+    messages = [{"role": "system", "content": "S"}, {"role": "user", "content": "U"}]
+    assert _engine()._call_summary_llm(messages, 0.0, frozenset({"no-train"})) == "PARENT"
+    assert seen == [(messages, frozenset({"no-train"}))]
+
+
+def test_generate_summary_du_parent_passe_par_le_prefixe(monkeypatch) -> None:
+    """Le vrai ``_generate_summary`` appelle la surcharge : c'est lui qui a cassé en changeant d'arité."""
+    _record_wire()
+    seen: dict = {}
+
+    def fake_call_llm(**kwargs):
+        seen.update(kwargs)
+        return _response("## Goal\nRésumé")
+
+    monkeypatch.setattr("cached_compressor_under_test.call_llm", fake_call_llm)
+    engine = _engine()
+    engine._window = WINDOW
+    # Ce contrôle du parent importe la boucle de conversation, donc l'amorçage complet de Hermes.
+    monkeypatch.setattr(engine, "_transcript_has_real_user_turn", lambda *a, **k: True, raising=False)
+    assert "Résumé" in (engine._generate_summary(list(WINDOW)) or "")
+    assert seen["messages"][:-1] == WIRE["messages"]
+    assert seen["messages"][-1]["role"] == "user"
+    assert _plugin.TURNS_POINTER in seen["messages"][-1]["content"]

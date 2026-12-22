@@ -7,6 +7,8 @@ s'enregistrer plutôt que de casser au milieu d'une compaction.
 
 from __future__ import annotations
 
+import inspect
+
 import pytest
 from support import load_plugin
 
@@ -50,3 +52,12 @@ def test_register_refuse_un_contrat_rompu(monkeypatch, caplog):
     _plugin.register(ctx)
     assert ctx.registered == []
     assert any("incompatible Hermes build" in record.getMessage() for record in caplog.records)
+
+
+@pytest.mark.parametrize("name", ["_call_summary_llm", "_build_summary_prompt", "_summarize_window"])
+def test_les_surcharges_acceptent_les_parametres_du_parent(name):
+    """Un paramètre ajouté en amont casse l'appel interne du parent, sans qu'aucun import ne bronche."""
+    engine = _plugin.CachedCompressor  # type: ignore[attr-defined]
+    ours = inspect.signature(getattr(engine, name)).parameters
+    theirs = inspect.signature(getattr(engine.__mro__[1], name)).parameters
+    assert len(ours) >= len(theirs), f"{name}: {list(theirs)} en amont, {list(ours)} ici"
